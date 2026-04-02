@@ -1,0 +1,613 @@
+#include <sd_defines.h>
+#include <sd_diskio.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <SPI.h>
+#include <SD.h>
+#include <Wire.h>
+#include <RTClib.h>
+#include <EEPROM.h>
+
+#include <ArduinoOTA.h>
+
+
+#include <DNSServer.h>
+const byte DNS_PORT = 53;
+DNSServer dnsServer;
+
+bool enableWiFi = true;  // Set to false to disable all WiFi functions
+
+unsigned long sensorReadDelay = 200;
+unsigned long prevSensorRead = 0;
+unsigned long serialPrintDelay = 1000;
+unsigned long prevSerialPrint = 0;
+unsigned long closingTime = 0;
+unsigned long closingDuration = 10; //10 seconds
+unsigned long currentTime = 0;
+unsigned long previousTime = 0;
+String FileName;
+
+uint8_t LEDPin = 2;
+uint8_t relayPin = 13;
+
+// Analog pins for current sensors and battery voltage
+uint8_t ampPin1 = 15;
+uint8_t ampPin2 = 34;
+uint8_t ampPin3 = 35;
+uint8_t ampPin4 = 36;
+uint8_t ampPin5 = 39;
+uint8_t voltPin = 25;
+
+
+// RTC and SD card
+//RTC_MCP79410 RTC;
+RTC_DS1307 RTC;
+const int chipSelect = 0; // SD card CS pin
+
+
+unsigned long lastActivityTime = 0;
+const unsigned long inactivityTimeout = 2 * 60 * 1000; // 10 minutes in milliseconds
+
+DateTime now;
+
+
+
+
+#define ON_TIME_ADDR 0  // Starting address for onTime
+#define OFF_TIME_ADDR sizeof(unsigned long)  // Starting address for offTime
+
+// Remplacez ces valeurs par vos pr�f�rences
+const char* ssid = "CRAC";
+const char* password = "CRAC06230";
+
+WebServer server(80);
+
+unsigned long onTime = 30; // Relais ON par d�faut (en s)
+unsigned long offTime = 10; // Relais OFF par d�faut (en s)
+
+bool relayState = false;
+unsigned long lastChange = 0;
+
+// Variables for averaging sensor readings
+float sumAmp1 = 0, sumAmp2 = 0, sumAmp3 = 0, sumAmp4 = 0, sumAmp5 = 0;
+float sumVolt = 0;
+unsigned long sampleCount = 0;
+
+
+void setup() {
+    Serial.begin(115200);
+    EEPROM.begin(512);
+    pinMode(LEDPin, OUTPUT);
+    digitalWrite(LEDPin, LOW);
+
+
+    pinMode(relayPin, OUTPUT);
+    digitalWrite(relayPin, LOW); // Relais OFF au d�marrage
+
+    // Configure analog input pins
+    pinMode(ampPin1, INPUT);
+    pinMode(ampPin2, INPUT);
+    pinMode(ampPin3, INPUT);
+    pinMode(ampPin4, INPUT);
+    pinMode(ampPin5, INPUT);
+    pinMode(voltPin, INPUT);
+
+
+    EEPROM.begin(512);  // Initialize EEPROM with a size of 512 bytes
+    // Load values from EEPROM, default to 1000 if not set
+    EEPROM.get(ON_TIME_ADDR, onTime);
+    if (onTime == 0xFFFFFFFF) {  // Check if uninitialized
+        onTime = 1;            // Default value
+    }
+
+    EEPROM.get(OFF_TIME_ADDR, offTime);
+    if (offTime == 0xFFFFFFFF) { // Check if uninitialized
+        offTime = 1;           // Default value
+    }
+
+
+
+    startRTC();
+
+    startSD();
+
+    if (enableWiFi) {
+        // Start Access Point
+        lastActivityTime = millis();
+        startWebserver();
+        // Start DNS server for captive portal
+        dnsServer.start(DNS_PORT, "*", WiFi.softAPIP());
+    }
+
+    startDataLog();
+
+
+
+}
+
+void startRTC() {
+    RTC.begin();
+    //RTC.adjust(DateTime(F(__DATE__), F(__TIME__))); // Enable battery backup
+    now = RTC.now();
+    currentTime = now.unixtime();
+    previousTime = currentTime;
+}
+
+void startSD() {
+    // Initialize SD card
+    if (!SD.begin(chipSelect)) {
+        Serial.println(F("SD card initialization failed!"));
+        //return;
+    }
+
+
+    now = RTC.now();
+    // Initialize file name
+    FileName = "/D" + String(now.year() - 2000);
+    if (now.month() < 10) FileName += F("0");
+    FileName += String(now.month());
+    if (now.day() < 10) FileName += F("0");
+    FileName += String(now.day()) + F(".CSV");
+    Serial.println(FileName);
+}
+
+void startWebserver() {
+    WiFi.softAP(ssid, password);
+    //WiFi.softAP("ssid", "password");
+    IPAddress IP = WiFi.softAPIP();
+    Serial.print(F("AP IP address: "));
+    Serial.println(IP);
+
+    // Start web server
+    server.on("/", handleRoot);
+    server.on("/download", handleDownload);
+    server.on("/list", handleList);
+    server.on("/settime", HTTP_POST, handleSetTime);
+    server.on("/getesptime", handleGetESPTime);
+    server.on("/settimes", HTTP_POST, handleSetTimes);
+
+    // Handle unknown URIs by redirecting to the root page
+    server.onNotFound([]() {
+        server.sendHeader("Location", String("http://") + WiFi.softAPIP().toString(), true);
+        server.send(302, "text/plain", ""); // Redirect with a 302
+        lastActivityTime = millis();
+        });
+
+    server.begin();
+}
+
+
+
+
+void loop() {
+
+    if (enableWiFi && WiFi.getMode() != WIFI_OFF) {
+        server.handleClient();
+        dnsServer.processNextRequest();
+    }
+
+    DateTime now = RTC.now();
+    currentTime = now.unixtime();
+
+    // Serial print sensor values every second
+    if (millis() - prevSerialPrint >= serialPrintDelay) {
+        prevSerialPrint = millis();
+
+        int amp1 = analogRead(ampPin1);
+        int amp2 = analogRead(ampPin2);
+        int amp3 = analogRead(ampPin3);
+        int amp4 = analogRead(ampPin4);
+        int amp5 = analogRead(ampPin5);
+        int volt = analogRead(voltPin);
+
+        /*Serial.print("Amp1: "); Serial.println(amp1 - volt);
+        Serial.print("Amp2: "); Serial.println(amp2 - volt);
+        Serial.print("Amp3: "); Serial.println(amp3 - volt);
+        Serial.print("Amp4: "); Serial.println(amp4 - volt);
+        Serial.print("Amp5: "); Serial.println(amp5 - volt);*/
+        Serial.print("Volt: "); Serial.println(volt);
+    }
+
+    if (relayState) {
+        // Read and accumulate sensor values while relay is ON
+        if (millis() - prevSensorRead >= sensorReadDelay) {
+            prevSensorRead = millis();
+
+            sumAmp1 += analogRead(ampPin1);
+            sumAmp2 += analogRead(ampPin2);
+            sumAmp3 += analogRead(ampPin3);
+            sumAmp4 += analogRead(ampPin4);
+            sumAmp5 += analogRead(ampPin5);
+            sumVolt += analogRead(voltPin);
+            sampleCount++;
+        }
+
+        if (millis() - lastChange >= onTime * 1000) {
+            digitalWrite(relayPin, LOW); // �teindre le relais
+            relayState = false;
+            lastChange = millis(); // r�initialiser le timer
+
+            // Calculate averages and log to SD card
+            if (sampleCount > 0) {
+                float avgAmp1 = sumAmp1 / sampleCount;
+                float avgAmp2 = sumAmp2 / sampleCount;
+                float avgAmp3 = sumAmp3 / sampleCount;
+                float avgAmp4 = sumAmp4 / sampleCount;
+                float avgAmp5 = sumAmp5 / sampleCount;
+                float avgVolt = sumVolt / sampleCount;
+
+                // Create log message
+                String logMsg = String(avgAmp1) + ";" + String(avgAmp2) + ";" +
+                               String(avgAmp3) + ";" + String(avgAmp4) + ";" +
+                               String(avgAmp5) + ";" + String(avgVolt);
+                logToSD(logMsg);
+            }
+        }
+    }
+    else {
+        if (millis() - lastChange >= offTime * 1000) {
+            digitalWrite(relayPin, HIGH); // Allumer le relais
+            relayState = true;
+            lastChange = millis(); // r�initialiser le timer
+
+            // Reset accumulators when relay turns ON
+            sumAmp1 = 0;
+            sumAmp2 = 0;
+            sumAmp3 = 0;
+            sumAmp4 = 0;
+            sumAmp5 = 0;
+            sumVolt = 0;
+            sampleCount = 0;
+        }
+    }
+
+
+
+    // Check for inactivity
+    if (millis() - lastActivityTime > inactivityTimeout && (WiFi.getMode() != WIFI_OFF)) {
+        Serial.println("Inactivity timeout, shutting down WiFi...");
+
+        // Arr�ter les services d�pendants du WiFi
+        server.stop();       // stoppe le WebServer
+        dnsServer.stop();    // stoppe le DNS
+        ArduinoOTA.end();    // stoppe OTA (sinon il reste attach� au netstack)
+        WiFi.softAPdisconnect(true);
+        WiFi.disconnect(true);
+        WiFi.mode(WIFI_OFF);
+    }
+
+}
+
+
+
+
+void handleSetTime() {
+    lastActivityTime = millis();
+    if (server.hasArg(F("pcTime"))) {
+        String pcTime = server.arg(F("pcTime"));
+        int year = pcTime.substring(0, 4).toInt();
+        int month = pcTime.substring(5, 7).toInt();
+        int day = pcTime.substring(8, 10).toInt();
+        int hour = pcTime.substring(11, 13).toInt();
+        int minute = pcTime.substring(14, 16).toInt();
+        int second = pcTime.substring(17, 19).toInt();
+
+        RTC.adjust(DateTime(year, month, day, hour, minute, second));
+        handleRoot();
+    }
+    else {
+        server.send(400, F("text/html"), F("PC Time not provided"));
+    }
+}
+
+void handleGetESPTime() {
+    DateTime now = RTC.now();
+    String espTime = String(now.year()) + F("-") +
+        (now.month() < 10 ? F("0") : F("")) + String(now.month()) + F("-") +
+        (now.day() < 10 ? F("0") : F("")) + String(now.day()) + F(" ") +
+        (now.hour() < 10 ? F("0") : F("")) + String(now.hour()) + F(":") +
+        (now.minute() < 10 ? F("0") : F("")) + String(now.minute()) + F(":") +
+        (now.second() < 10 ? F("0") : F("")) + String(now.second());
+    server.send(200, F("text/plain"), espTime);
+}
+
+void handleSetTimes() {
+    lastActivityTime = millis();
+    if (server.hasArg(F("onTime")) && server.hasArg(F("offTime"))) {
+        onTime = server.arg(F("onTime")).toInt();
+        offTime = server.arg(F("offTime")).toInt();
+
+        // Save to EEPROM
+        EEPROM.put(ON_TIME_ADDR, onTime);
+        EEPROM.put(OFF_TIME_ADDR, offTime);
+        EEPROM.commit();
+
+        handleRoot();
+    }
+    else {
+        server.send(400, F("text/html"), F("Parameters not provided"));
+    }
+}
+void handleRoot() {
+    lastActivityTime = millis();
+    String html = R"=====(
+<html>
+<head>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      background-color: #f4f4f9;
+      margin: 0;
+      padding: 20px;
+    }
+    .container {
+      max-width: 800px;
+      margin: auto;
+      background: white;
+      padding: 20px;
+      border-radius: 8px;
+      box-shadow: 0 0 10px rgba(0, 0, 0, 0.1);
+    }
+    h1, h2 {
+      color: #333;
+    }
+    input[type="number"] {
+      width: 100px;
+      padding: 8px;
+      margin: 5px;
+      border: 1px solid #ccc;
+      border-radius: 4px;
+    }
+    button, input[type="submit"] {
+      background-color: #4CAF50;
+      color: white;
+      padding: 10px 15px;
+      margin: 8px 0;
+      border: none;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    button:hover, input[type="submit"]:hover {
+      background-color: #45a049;
+    }
+    a {
+      color: #4CAF50;
+      text-decoration: none;
+    }
+    a:hover {
+      text-decoration: underline;
+    }
+    .file-list {
+      margin-top: 20px;
+    }
+    .file-list ul {
+      list-style: none;
+      padding: 0;
+    }
+    .file-list li {
+      padding: 10px;
+      margin: 5px 0;
+      background: #f9f9f9;
+      border-radius: 4px;
+    }
+  </style>
+</head>
+<body>
+  <div class='container'>
+    <h1>IRONMAN Configuration Interface</h1>
+    <p>IRONMAN Time: <span id='espTime'>)=====";
+
+    DateTime now = RTC.now();
+    String espTime = String(now.year()) + "-"
+        + (now.month() < 10 ? "0" : "") + String(now.month()) + "-"
+        + (now.day() < 10 ? "0" : "") + String(now.day()) + " "
+        + (now.hour() < 10 ? "0" : "") + String(now.hour()) + ":"
+        + (now.minute() < 10 ? "0" : "") + String(now.minute()) + ":"
+        + (now.second() < 10 ? "0" : "") + String(now.second());
+
+    html += espTime + R"=====(
+    </span></p>
+    <p>Local Time: <span id='localTime'></span></p>
+    <form action='/settime' method='post'>
+      <input type='hidden' id='pcTime' name='pcTime'>
+      <button type='button' onclick='setPCTime()'>Synchronise clocks</button>
+    </form>
+
+    <h2>Relay Control Settings</h2>
+    <form action='/settimes' method='post'>
+      <label>ON Time (seconds): <input type='number' name='onTime' value=')=====";
+    html += String(onTime);
+    html += R"=====('>
+      </label><br>
+      <label>OFF Time (seconds): <input type='number' name='offTime' value=')=====";
+    html += String(offTime);
+    html += R"=====('>
+      </label><br>
+      <input type='submit' value='Update Times'>
+    </form>
+
+    <h2>CSV Files on SD Card</h2>
+    <div class='file-list'>
+      <ul>
+)=====";
+
+    // List CSV files
+    File root = SD.open("/");
+    while (true) {
+        File entry = root.openNextFile();
+        if (!entry) break;
+        if (entry.isDirectory()) continue;
+        String filename = String(entry.name());
+        if (filename.endsWith(".CSV") || filename.endsWith(".csv")) {
+            html += "<li><a href='/download?filename=" + filename + "'>" + filename + "</a></li>";
+        }
+        entry.close();
+    }
+
+    html += R"=====(
+      </ul>
+    </div>
+  </div>
+  <script>
+    function setPCTime() {
+      var now = new Date();
+      var pcTime = now.getFullYear() + '-' +
+                   ('0' + (now.getMonth() + 1)).slice(-2) + '-' +
+                   ('0' + now.getDate()).slice(-2) + ' ' +
+                   ('0' + now.getHours()).slice(-2) + ':' +
+                   ('0' + now.getMinutes()).slice(-2) + ':' +
+                   ('0' + now.getSeconds()).slice(-2);
+      document.getElementById('pcTime').value = pcTime;
+      document.forms[0].submit();
+    }
+
+    function updateLocalTime() {
+      var now = new Date();
+      var localTime = now.getFullYear() + '-' +
+                      ('0' + (now.getMonth() + 1)).slice(-2) + '-' +
+                      ('0' + now.getDate()).slice(-2) + ' ' +
+                      ('0' + now.getHours()).slice(-2) + ':' +
+                      ('0' + now.getMinutes()).slice(-2) + ':' +
+                      ('0' + now.getSeconds()).slice(-2);
+      document.getElementById('localTime').innerText = localTime;
+    }
+
+    function updateESPTime() {
+      var xhr = new XMLHttpRequest();
+      xhr.onreadystatechange = function() {
+        if (xhr.readyState == 4 && xhr.status == 200) {
+          document.getElementById('espTime').innerText = xhr.responseText;
+        }
+      };
+      xhr.open('GET', '/getesptime', true);
+      xhr.send();
+    }
+
+    setInterval(updateLocalTime, 1000);
+    setInterval(updateESPTime, 1000);
+    updateLocalTime();
+    updateESPTime();
+  </script>
+</body>
+</html>
+)=====";
+
+    server.send(200, "text/html", html);
+}
+
+
+
+void handleDownload() {
+    lastActivityTime = millis();
+    if (server.hasArg(F("filename"))) {
+        String filename = server.arg(F("filename"));
+        File file = SD.open("/" + filename);
+        if (file) {
+            server.sendHeader(F("Content-Disposition"), "attachment; filename=" + filename);
+            server.streamFile(file, F("text/plain"));
+            file.close();
+        }
+        else {
+            server.send(404, F("text/plain"), F("File not found"));
+        }
+    }
+    else {
+        server.send(400, F("text/plain"), F("Filename not provided"));
+    }
+}
+
+void handleList() {
+    lastActivityTime = millis();
+    String html = F("<html><head>");
+    html += F("<link rel='stylesheet' href='https://stackpath.bootstrapcdn.com/bootstrap/4.3.1/css/bootstrap.min.css'>");
+    html += F("</head><body><div class='container'>");
+    html += F("<h1 class='mt-4'>Files on SD Card</h1><ul class='list-group'>");
+    File root = SD.open(F("/"));
+    while (true) {
+        File entry = root.openNextFile();
+        if (!entry) break;
+        if (entry.isDirectory()) continue;
+        html += "<li class='list-group-item'><a href='/download?filename=" + String(entry.name()) + F("'>") + String(entry.name()) + F("</a></li>");
+        entry.close();
+    }
+    html += F("</ul>");
+    html += F("<a href='/' class='btn btn-primary mt-4'>Back to Config</a>");
+    html += F("</div></body></html>");
+    server.send(200, F("text/html"), html);
+}
+
+void logToSD(String msg) {
+    //if (FileName.length() < 6) startDataLog();
+    Serial.print(F("Attempting to open file: "));
+    Serial.println(FileName);
+    //FileName = "/D123456.csv";
+
+    String str = "";
+
+    DateTime now = RTC.now();
+    str = String(now.year()) + "/";
+    if (now.month() < 10) str += F("0");
+    str += String(now.month()) + "/";
+    if (now.day() < 10) str += F("0");
+    str += String(now.day()) + " ";
+    if (now.hour() < 10) str += F("0");
+    str += String(now.hour()) + ":";
+    if (now.minute() < 10) str += F("0");
+    str += String(now.minute()) + ":";
+    if (now.second() < 10) str += F("0");
+    str += String(now.second()) + ";";
+
+
+    str += msg;
+    str += ";\n";
+    writeFile(SD, FileName.c_str(), str.c_str());
+    Serial.println("LOG:" + str);
+
+}
+
+void writeFile(fs::FS& fs, const char* path, const char* message) {
+    Serial.printf("Writing file: %s\n", path);
+
+    File file = fs.open(path, FILE_APPEND);
+    if (!file) {
+        Serial.println("Failed to open file for writing");
+        return;
+    }
+
+    if (file.print(message)) {
+        Serial.println("File written");
+    }
+    else {
+        Serial.println("Write failed");
+    }
+    file.close();
+}
+
+void startDataLog() {
+    String str = "";
+
+    DateTime now = RTC.now();
+    str = String(now.year()) + "/";
+    if (now.month() < 10) str += F("0");
+    str += String(now.month()) + "/";
+    if (now.day() < 10) str += F("0");
+    str += String(now.day()) + " ";
+    if (now.hour() < 10) str += F("0");
+    str += String(now.hour()) + ":";
+    if (now.minute() < 10) str += F("0");
+    str += String(now.minute()) + ":";
+    if (now.second() < 10) str += F("0");
+    str += String(now.second()) + ";IRONMAN Power ON;\n";
+
+    writeFile(SD, FileName.c_str(), str.c_str());
+
+
+    DateTime fe = DateTime(closingTime);
+    str = F("Experiment due closing Time:");
+    str += String(fe.year()) + "/" + String(fe.month()) + "/" + String(fe.day()) + " " + String(fe.hour()) + ":" + String(fe.minute()) + ":" + String(fe.second()) + ";\n";
+
+    writeFile(SD, FileName.c_str(), str.c_str());
+}
+
+
+

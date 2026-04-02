@@ -1,0 +1,207 @@
+================================================================================
+PROMPT 1 — Initial code + full specification
+================================================================================
+
+[Document 1: Original PLC code — desalinator.ino]
+[Document 2: Instructions for changes]
+
+I pasted a PLC script for the control of a desalinator, and the instructions to change it, please execute all the instructions exhaustively, with a fully implemented crosstalk between the parameters passed by the users in the frontend to those used in the backed and vice versa
+
+
+================================================================================
+PROMPT 2 — UI and serial fixes
+================================================================================
+
+Overall very nice. Please re-organize the system status report in the serial monitor so it resembles more the table shown on the webpage.
+
+Currently, it's hard to properly change the values in the page because they get erased whenever the page actualizes. The same goes for the Motor: ON/OFF switch when in manual control of the stepper, an probably other parameters.
+
+The warning on the high pressure should actually be on the max hp pump pressure, not the instantaneous one. It also seems that the pump alarm gets randomly triggered even when the pressure is much lower than the thresholds.
+
+Please correct all of that. Thanks :)
+
+
+================================================================================
+PROMPT 3 — Compilation fix
+================================================================================
+
+Compilation error:
+In function 'void computeHPPID()': 'hpMutex' was not declared in this scope
+
+
+================================================================================
+PROMPT 4 — Stepper bounce + rogue alarms
+================================================================================
+
+It's now easy to change the number of points for averaging, but the problem persists for the stepper in manual mode. It switches from Motor: ON to Motor: OFF when the page refreshes (I think).
+
+Also, rogue warnings and alarms keep triggering. Try finding out why and correct it, and also display the exact cause of the alarm (inst or avg, and the value that triggered it). Thanks!
+
+
+================================================================================
+PROMPT 5 — New alarms + CSV improvements + file listing
+================================================================================
+
+Additional changes that you should implement:
+-Cut-off HP pump alarm on, that should also be displayed on the interface if they are triggered: 
+a. if the average SW_in pressure is too low (initialized at 0.2bar for now but stored as a param on the ROM, entered by the user through the interface)
+b. if the average HP pump flow is too low (initialized at 9L/min for now but stored as a param on the ROM, entered by the user through the interface)
+c. modify the current instantaneous cutoff, instead of a single value above the threshold, there should be at least 2 among the points used for averaging, to avoid flukes
+-Datalog handling:
+a. One csv file per day with the name format yyyy-mm-dd_datalog.csv
+b. Add a header to the file, within the file use ";" instead of ",", store a timestamp, record all average values fed by the various sensors, the different PID outputs or the forced setting entered by the user, and whether they are forced or regulating
+c. A list of csv files (below the save parameters button maybe) where you can click on the one that you want to download
+
+
+================================================================================
+PROMPT 6 — Flow alarm delay
+================================================================================
+
+Since the flow takes some time to ramp up after startup, leave some time (parametrized through the interface, initialized at 10 seconds) before checking the flow criteria for the alarm
+
+
+================================================================================
+PROMPT 7 — Param migration + CSV targets/alarms
+================================================================================
+
+Very nice, thanks. Load the existing parameter file, don't erase it. The values are set in it.
+In the csv file, add the targets of the PID, and whether the warning and alarms are off, if the alarm is triggered, add the cause of the alarm.
+
+
+================================================================================
+PROMPT 8 — Drop pressure button + pump-off behavior
+================================================================================
+
+Add "Drop pressure button" --> drops the pressure by rotating the motor 200 steps counter-clock wise
+If that's not the case, if the HP pump turns off for any reason: stop regulating and disengage the stepper, and stop regulating the brine pressure
+
+
+================================================================================
+PROMPT 9 — Table styling + fresh water flow
+================================================================================
+
+In the table, switch the light grey and blue color for inst and avg value. Use bold characters only for the different flows, the temperature, the salinity, and the high pressure.
+Add a raw "fresh water flow (L/min)" which is the difference between the total pump flow and the brine flow
+
+
+================================================================================
+PROMPT 10 — Drop pressure 400 + alarm auto-drop
+================================================================================
+
+Modify the "pressure drop" button so it drops of 400 instead of the current 200 counter clock wise steps.
+Similarly, if an alarm goes off and the pump turns off, it should turn 400 steps counter clock wise
+
+
+================================================================================
+PROMPT 11 — Motor disable after steps
+================================================================================
+
+Once the steps have been taken, the motor should be disabled
+
+
+================================================================================
+PROMPT 12 — Clarification question
+================================================================================
+
+When the pump is shut down manually using the button on the interface, does the stepper turn back as well to drop the pressure, or does it only do it when it switches off due to an alarm ?
+
+
+================================================================================
+PROMPT 13 — No change, just info
+================================================================================
+
+No, just wanted to know.
+
+
+================================================================================
+PROMPT 14 — French documentation request
+================================================================================
+
+[Photos: 1-ensemble.jpg, 2-regul_pression.jpg]
+[Document: System description + startup/shutdown procedures in French]
+
+Peux-tu écrire une documentation exhaustive en français pour le code et le fonctionnement de l'interface ?
+
+Ajoutez-y le texte que je viens de coller en modifiant éventuellement l'orthographe et la grammaire, et très légèrement les tournures de phrase au besoin mais de manière minimale et sans dénaturer le fond. Ne traduis pas les termes anglais car ils se réfèrent à des éléments du code écrit ci-dessus. Le texte collé sera au début de la documentation. Il y a deux espaces entre parenthèses qui se réfèrent à des photos que j'ai collées aussi, tu peux les ajouter à ces endroits là en remplaçant leur nom par "Figure n" et la légende que j'ai déjà écrite.
+
+
+================================================================================
+PROMPT 15 — Documentation update with maintenance + pin table
+================================================================================
+
+[Photos: 3-remplissage_huile.jpg, 4-vidange_huile.jpg, 5-huile_aws.jpg, 6-niveau_huile_1.jpg, 7-niveau_huile_2.jpg]
+
+Édite le document avec ce qui suit stp.
+
+Modifie les procédures comme suit:
+
+2.1 Procédure de démarrage
+1.     Ouvrir la vanne à poignée orange en amont de la soupape, en gardant celle à l'entrée du dessalinisateur fermée. Laisser éventuellement l'air dégazer à travers la soupape de dégazage. Attention, la température réglée pour la sortie de vanne de mixage ne devrait pas être inférieure à 14 °C.
+2.     Ouvrir complètement la vanne à l'entrée du dessalinisateur. La vanne PVC en parallèle de l'électrovanne V1 doit être au moins partiellement ouverte afin de laisser l'eau circuler. Vérifier la bonne circulation de l'eau et laisser l'eau circuler dans le système au moins 5 minutes.
+3.     Éteindre le coffret grâce au sectionneur présent sur la gauche. Attendre 10 secondes. Le rallumer.
+4.     Se connecter au réseau WiFi du dessalinisateur. SSID : DESALINATOR, mot de passe : DESALINATOR06230. La connexion peut prendre quelques dizaines de secondes après le rallumage du coffret.
+5.     Ouvrir un navigateur et accéder à la page 192.168.4.1.
+6.     Vérifier que HP Pump est OFF, Regulation est OFF, que la vanne de régulation de pression « Brine Pressure PID » n'est pas forcée (case « Force valve » non cochée), et que celle de régulation de salinité « Brine Salinity PID » est forcée à une valeur de 0 %. Si ce n'est pas le cas, faire les modifications et cliquer sur « Save All Parameters ».
+7.     Allumer la pompe en cliquant sur « HP Pump : OFF » qui devrait rapidement devenir vert et afficher « HP Pump : ON ». Si une alarme de débit s'affiche, vérifier que le bouton manuel à droite du coffret est bien allumé.
+8.     Laisser circuler l'eau au moins 5 minutes avec la pompe allumée à faible pression. Elle devrait se situer en dessous de 20 bars normalement.
+9.     Le système peut ensuite être mis en pression. Soit manuellement en cliquant sur « Manual stepper control » puis « Motor : ON » et en faisant des incréments de 25-50 steps dans le sens Clockwise, puis en lançant la régulation lorsque la valeur se rapproche de la consigne ; soit en lançant directement la régulation, ce qui prendra un peu plus de temps. Une valeur consigne Target de 59 bars dans « HP Pressure Regulation » devrait bien fonctionner. Normalement, Kp = 0.5, Ki = 0.05 et Kd = 0.
+10.  Une fois le système en pression, forcer la vanne de rebouclage (Brine Salinity PID, « Force valve ») autour de 70 %.
+11.  Une fois l'électrovanne de rebouclage en position, fermer très doucement la vanne en entrée du dessalinisateur pour atteindre une pression d'environ 0,5 bar. Attention, il faut également que la vanne PVC en parallèle de V1 soit partiellement fermée pour que les pressions s'équilibrent — fermée de telle façon que la pression de saumure soit de 4 bars lorsque V1 et V2 sont forcées à 0 % (c'est le cas si vous n'y avez pas touché).
+12.  Patienter quelques minutes afin que le système s'équilibre. Ajuster l'ouverture de la vanne de rebouclage afin d'atteindre une salinité de l'ordre de 52 PSU pour la saumure. Pour atteindre cette valeur, le débit entrant d'« Incoming sea water » doit être de l'ordre de 4,5 à 5 L/min.
+13.  C'est bon !
+2.2 Procédure d'arrêt
+1.     Sur l'interface, cliquer sur « Drop Pressure ». La pression devrait rapidement baisser sous les 20 bars en moyenne. Si elle est plus élevée, ne pas hésiter à cliquer sur « Manual stepper control », « Motor ON » et ajouter quelques incréments de 50 steps en mode « Counter-clockwise ».
+2.     Forcer la vanne « Brine Salinity PID » à 0 %. Laisser tourner 5 minutes.
+3.     Cliquer sur « HP Pump : ON » qui devrait devenir rouge et afficher « HP Pump : OFF ». La pompe s'éteint.
+4.     Vous pouvez fermer la vanne en entrée de dessalinisateur et celle en amont de la soupape.
+
+Ajoute les parties suivantes à la suite des procédures, en mettant les noms de parties adéquats, en reformulant de manière minimale de manière à fluidifier orthographe, grammaire et en plaçant les photos que je t'ai jointes:
+
+Maintenance :
+1.      Rinçage :
+Lors d'un arrêt de plus de 24h, le système doit être rincé à l'eau douce pour éviter cristallisation de sels et développement biologique sur les membranes. Ce rinçage doit être répété toutes les semaines si le système n'est pas utilisé. Pour des arrêts prolongés, il est recommandé de faire circuler une solution de préservation dans les membranes comme décrit dans le chapitre maintenance.
+Il est possible de rincer le système de deux façons différentes :
+a.      Rinçage en utilisant le perméat :
+Une vingtaine de litres d'eau produite par le dessalinisateur doit être mise de côté dans un contenant propre. La pompe basse pression doit ensuite être connectée directement à l'entrée du dessalinisateur et mise en route. Une fois que de l'eau circule bien dans le système, la pompe haute pression peut être allumée, mais sans mettre le système en pression. Laisser la pompe tourner jusqu'à ce que l'essentiel de l'eau mise de côté ait été utilisée. Arrêter le système et refermer ensuite les vannes à l'entrée et en sortie du système.
+Cette méthode n'a pas montré son efficacité lors d'un essai réalisé le 16/03/2026 en raison de difficultés à amorcer la pompe basse pression. Elle reste la méthode à privilégier si le problème d'amorce est résolu.
+b.      Rinçage en utilisant l'eau du réseau :
+L'eau douce du réseau peut être utilisée, mais uniquement si elle passe à travers un filtre à charbon pour la déchlorer au préalable.
+ATTENTION : rincer à l'eau du réseau sans filtre à charbon peut endommager les membranes de manière permanente.
+Un tuyau d'arrosage peut ainsi être connecté directement à l'entrée du porte filtre dont on aura au préalable remplacé la cartouche par une cartouche filtrante à charbon ayant une maille de 5µm. Une fois que de l'eau circule bien dans le système, la pompe haute pression peut être allumée, mais sans mettre le système en pression. Laisser la pompe tourner pendant 2-5 minutes. Arrêter le système et refermer ensuite les vannes à l'entrée et en sortie du système.
+ 
+2.  Vidange d'huile :
+ 
+A effectuer après 50h d'utilisation de la pompe lors de la mise en service, puis toutes les 300h. Cette durée peut être dépassée occasionnellement si les besoins expérimentaux l'exigent ; eg pour une expérience de 4 semaines où un arrêt serait problématique, elle peut tourner en continu.
+Étapes de la vidange :
+Photo 3-remplissage_huile : 1. Dévisser le bouchon de remplissage d'huile au-dessus de la pompe
+Photo 4-vidange_huile : 2. Dévisser le bouchon de vidange sous la pompe en ayant placé un récipient pour recueillir l'huile usagée (moins de 500mL) Fermer le bouchon une fois toute l'huile évacuée.
+Photo 5-huile_aws : 3.a. Remplir un contenant d'environ 500mL d'huile Hyspin AWS 32 pour faciliter le remplissage du compartiment huile de la pompe.
+Photos 6-niveau_huile_1 et 7-niveau_huile_2 côte à côte : A l'aide d'un entonnoir, remplir d'huile le compartiment jusqu'à atteindre les points rouges. Vérifier que le niveau se situe entre « MIN » et « MAX » en revissant le bouchon. Ajuster au besoin et revisser le bouchon.
+
+Modifie le dernier tableau avec:
+
+ 
+8.4 Correspondance des broches
+Le tableau suivant résume l'affectation des entrées/sorties du contrôleur :
+Broche	Type	Capteur/Actionneur	Rôle
+I0_7	Analogique in	Capteur pression IFM PT9552	Haute pression (HP_P)
+I0_8	Analogique in	Débitmètre IFM SV3151	Débit eau entrante (SW_F)
+I0_9	Analogique in	Débitmètre IFM SV4051	Débit saumure (BR_F)
+I0_10	Analogique in	Débitmètre IFM SV4051	Débit entrée pompe (HP_F)
+I0_11	Analogique in	Capteur pression BAMO 805 404	Pression entrante (SW_P)
+I0_12	Analogique in	Capteur pression BAMO 805 404	Pression saumure (BR_P)
+A0_5	Analogique out	Vanne V1 BELIMO LR24A-SR R2015-4-S1	Pression saumure
+A0_7	Analogique out	Vanne V2 BELIMO LR24A-SR R3015-4-S1	Rebouclage (salinité)
+Q0_0	Digital out	Moteur pas à pas Sanyo Denki 103H5208-0483	Enable
+Q0_1	Digital out	Moteur pas à pas Sanyo Denki 103H5208-0483	Direction
+Q0_2	Digital out	Moteur pas à pas Sanyo Denki 103H5208-0483	Step
+Q0_3	Digital out	Relais d'interface Phoenix Contact RIF-0-RPT-24DC/21	Pompe haute pression
+RS485 #1	Série	Sonde conductivité Hamilton Conducell 4UPtF Arc 120	Saumure (cond., temp., sal.)
+RS485 #2	Série	Sonde conductivité Hamilton Conducell 4UPtF Arc 120	Eau entrante (cond., temp., sal.)
+
+
+================================================================================
+PROMPT 16 — Assemble prompts
+================================================================================
+
+Can you assemble all the prompts I sent you in this conversation into a single file ?

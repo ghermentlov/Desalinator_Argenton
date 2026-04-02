@@ -1,0 +1,492 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <ESPmDNS.h>
+#include <RTC2.h>
+#include <SPI.h>
+#include "SD.h"
+#include <RS485.h>
+#include "RS485Probes.h" 
+
+const char* ssid = "DESALINATOR";
+const char* password = "DESALINATOR06230";
+
+DNSServer dnsServer;
+WebServer server(80);
+
+// Hardware & Timing Constants
+const float VOLT_PER_BIT = 10.0 / 2047.0;
+const float SENSE_RESISTOR_OHMS = 463.0;
+const int SD_CS = 13; 
+const int AVG_WINDOW = 5;
+
+// RS485 Probes & Salinity Averaging
+Probe probe1(1); // Brine
+Probe probe2(2); // SW_in
+unsigned long lastRS485Time = 0;
+int currentProbeID = 1;
+bool readCondState = true; 
+
+float salHistory[2][AVG_WINDOW];
+int salHistoryIdx[2] = {0, 0};
+bool salBufferFilled[2] = {false, false};
+
+// Analog Sensor History
+float sensorHistory[6][AVG_WINDOW];
+int historyIndex = 0;
+bool bufferFilled = false;
+
+// Pin Mapping
+int inputPins[] = {I0_7, I0_8, I0_9, I0_10, I0_11, I0_12};
+String inputPinNames[] = {"HP Pump", "Flow_SW_in", "Flow_Brine", "Flow_HPP_in", "Pressure_SW_in", "Pressure_Brine"};
+String pinUnits[] = {" bar", " L/m", " L/m", " L/m", " bar", " bar"};
+
+int outputPins[] = {A0_5, A0_7};
+String outputPinNames[] = {"brinePressureValve", "feedbackValve"};
+float outValues[] = {0.0, 0.0}; 
+
+// PID & Pump Controls
+float Kp = 1.0, Ki = 0.1, Kd = 0.05;
+float lastError = 0, integralSum = 0;
+bool forceValve = true; 
+float pidOutput = 0;
+unsigned long lastPIDTime = 0;
+
+const int pinRelayHPPump = Q0_3;
+bool hpPumpState = false; 
+
+// Stepper Motor Variables
+const int pinEnable = Q0_0;
+const int pinDir    = Q0_1;
+const int pinStep   = Q0_2;
+
+bool stepperEnabled = false;
+bool stepperDir = true; // true = FWD, false = REV
+long stepperTargetSteps = 0;
+long stepperCurrentSteps = 0;
+unsigned long lastStepMicros = 0;
+const int stepDelayMicroseconds = 2500;
+bool stepPinState = false;
+
+unsigned long lastLogTime = 0;
+unsigned long lastSerialTime = 0;
+const unsigned long logInterval = 10000; 
+const unsigned long serialInterval = 2000;
+
+// --- Calculation & Averaging Helpers ---
+
+String safeFloat(float val) {
+  return isnan(val) ? "null" : String(val);
+}
+
+float getSensorValue(int index) {
+  int rawADC = analogRead(inputPins[index]);
+  float voltage = rawADC * VOLT_PER_BIT;
+  float current_mA = (voltage / SENSE_RESISTOR_OHMS) * 1000.0;
+  float result = 0.0;
+
+  if (index == 0) result = (voltage / 10.0) * 100.0;
+  else if (index == 1) result = rawADC * 7.5 / 1120 - 2.5; 
+  else if (index >= 2 && index <= 3) result = rawADC * 7.5 / 887 - 2.5;
+  else if (index >= 4) result = (current_mA - 4.0) * (4.0 / 16.0);
+  
+  return max(0.0f, result);
+}
+
+float getRollingAverage(int index) {
+  int count = bufferFilled ? AVG_WINDOW : historyIndex;
+  if (count == 0) return 0;
+  float sum = 0;
+  for (int i = 0; i < count; i++) sum += sensorHistory[index][i];
+  return sum / count;
+}
+
+void updateSalinityHistory(int probeIdx, float salinity) {
+  if (!isnan(salinity)) {
+    salHistory[probeIdx][salHistoryIdx[probeIdx]] = salinity;
+    salHistoryIdx[probeIdx]++;
+    if (salHistoryIdx[probeIdx] >= AVG_WINDOW) {
+      salHistoryIdx[probeIdx] = 0;
+      salBufferFilled[probeIdx] = true;
+    }
+  }
+}
+
+float getSalinityAverage(int probeIdx) {
+  int count = salBufferFilled[probeIdx] ? AVG_WINDOW : salHistoryIdx[probeIdx];
+  if (count == 0) return NAN;
+  float sum = 0;
+  for (int i = 0; i < count; i++) sum += salHistory[probeIdx][i];
+  return sum / count;
+}
+
+int percentToDAC(float percentage) {
+  float voltage = 2.0 + (constrain(percentage, 0, 100) * 0.08); 
+  return (int)((voltage / 10.0) * 4095.0);
+}
+
+void computePID() {
+  unsigned long now = millis();
+  float dt = (now - lastPIDTime) / 1000.0;
+  if (dt <= 0.1) return; 
+  lastPIDTime = now;
+
+  float setpoint = getSensorValue(4); 
+  float input = getSensorValue(5);    
+  float error = input - setpoint; 
+  
+  integralSum = constrain(integralSum + (error * dt), -50, 50);
+  float derivative = (error - lastError) / dt;
+  pidOutput = constrain((Kp * error) + (Ki * integralSum) + (Kd * derivative), 0, 100);
+  lastError = error;
+
+  if (!forceValve) {
+    outValues[0] = pidOutput;
+    analogWrite(outputPins[0], percentToDAC(outValues[0]));
+  }
+}
+
+// --- Stepper Motor Non-Blocking Controller ---
+void handleStepper() {
+  if (!stepperEnabled || stepperCurrentSteps >= stepperTargetSteps) return;
+
+  unsigned long currentMicros = micros();
+  if (currentMicros - lastStepMicros >= stepDelayMicroseconds) {
+    lastStepMicros = currentMicros;
+    stepPinState = !stepPinState;
+    digitalWrite(pinStep, stepPinState ? HIGH : LOW);
+
+    // Increment step count only after a full HIGH/LOW cycle completes
+    if (!stepPinState) { 
+      stepperCurrentSteps++;
+      if (stepperCurrentSteps >= stepperTargetSteps) {
+        stepperTargetSteps = 0;
+        stepperCurrentSteps = 0;
+      }
+    }
+  }
+}
+
+// --- RS485 Sequencer ---
+
+void updateProbes() {
+  if (millis() - lastRS485Time > 1000) {
+    uint16_t reg = readCondState ? ADDR_COND : ADDR_TEMP;
+    Probe* p = (currentProbeID == 1) ? &probe1 : &probe2;
+    
+    Probe::sendRequest(currentProbeID, reg);
+    
+    float val = 0;
+    if (Probe::getResponse(currentProbeID, val)) {
+      if (readCondState) {
+        p->conductivity = val;
+      } else { 
+        p->temperature = val; 
+        p->updateSalinity(); 
+        updateSalinityHistory(currentProbeID - 1, p->salinity); 
+      }
+    } else {
+      p->setDisconnected();
+    }
+
+    if (!readCondState) currentProbeID = (currentProbeID == 1) ? 2 : 1;
+    readCondState = !readCondState;
+    lastRS485Time = millis();
+  }
+}
+
+// --- Setup ---
+
+void setup() {
+  delay(1500);
+  Serial.begin(115200);
+  RS485.begin(19200, HALFDUPLEX);
+  analogReadResolution(11);
+
+  for (int i = 0; i < 2; i++) {
+    pinMode(outputPins[i], OUTPUT);
+    analogWrite(outputPins[i], percentToDAC(0));
+  }
+  for (int i = 0; i < 6; i++) pinMode(inputPins[i], INPUT);
+  
+  pinMode(pinRelayHPPump, OUTPUT);
+  digitalWrite(pinRelayHPPump, LOW); 
+
+  // Stepper Init
+  pinMode(pinEnable, OUTPUT);
+  pinMode(pinDir, OUTPUT);
+  pinMode(pinStep, OUTPUT);
+  digitalWrite(pinEnable, HIGH); // Start disabled (assuming active LOW driver)
+  digitalWrite(pinDir, HIGH);
+  digitalWrite(pinStep, LOW);
+
+  if (SD.begin(SD_CS)) Serial.println("SD Card & RS485 Ready.");
+
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(ssid, password);
+  MDNS.begin("desalinator");
+  dnsServer.start(53, "*", WiFi.softAPIP());
+
+  server.on("/", handleRoot);
+  server.on("/getdata", handleGetData);
+  server.on("/setoutputs", HTTP_POST, handleSetOutputs);
+  server.on("/togglepump", HTTP_POST, handleTogglePump);
+  server.on("/setstepper", HTTP_POST, handleSetStepper); // New Stepper Route
+  server.on("/download", handleDownload);
+  server.begin();
+  
+  Serial.println("System Running - Awaiting Data...");
+}
+
+void loop() {
+  dnsServer.processNextRequest();
+  server.handleClient();
+  computePID();
+  updateProbes();
+  handleStepper(); // Execute stepper logic constantly without blocking
+
+  if (millis() - lastSerialTime >= serialInterval) {
+    lastSerialTime = millis();
+    
+    Serial.println("\n=========================================");
+    Serial.println("           SYSTEM STATUS REPORT          ");
+    Serial.println("=========================================");
+    
+    for (int i = 0; i < 6; i++) {
+      float v = getSensorValue(i);
+      sensorHistory[i][historyIndex] = v;
+      Serial.printf("%-15s | Inst: %5.2f | Avg: %5.2f %s\n", 
+                    inputPinNames[i].c_str(), v, getRollingAverage(i), pinUnits[i].c_str());
+    }
+    
+    Serial.println("-----------------------------------------");
+    
+    probe1.printReport(); 
+    Serial.printf("           -> Salinity | Inst: %5.2f | Avg: %5.2f PSU\n", probe1.salinity, getSalinityAverage(0));
+                  
+    probe2.printReport(); 
+    Serial.printf("           -> Salinity | Inst: %5.2f | Avg: %5.2f PSU\n", probe2.salinity, getSalinityAverage(1));
+                  
+    Serial.println("-----------------------------------------");
+    
+    Serial.printf("PID Mode: %s | Out: %.1f%%\n", forceValve ? "MANUAL" : "AUTO", pidOutput);
+    for (int i = 0; i < 2; i++) {
+      float v = 2.0 + (outValues[i] * 0.08);
+      Serial.printf("%-18s: %5.1f%% (%.2fV)\n", outputPinNames[i].c_str(), outValues[i], v);
+    }
+    Serial.println("=========================================\n");
+
+    historyIndex = (historyIndex + 1) % AVG_WINDOW;
+    if (historyIndex == 0) bufferFilled = true;
+  }
+  
+  if (millis() - lastLogTime >= logInterval) {
+    lastLogTime = millis();
+    logToSD();
+  }
+}
+
+// --- Handlers ---
+
+void handleGetData() {
+  RTC.read();
+  char buf[25];
+  sprintf(buf, "%04d-%02d-%02d %02d:%02d:%02d", RTC.getYear(), RTC.getMonth(), RTC.getMonthDay(), RTC.getHour(), RTC.getMinute(), RTC.getSecond());
+
+  String json = "{\"time\":\"" + String(buf) + "\",";
+  json += "\"pump\":" + String(hpPumpState ? "true" : "false") + ",";
+  
+  // Inject stepper state into JSON
+  json += "\"stepper\":{\"en\":" + String(stepperEnabled ? "true" : "false") + ",\"dir\":" + String(stepperDir ? "true" : "false") + ",\"rem\":" + String(stepperTargetSteps - stepperCurrentSteps) + "},";
+
+  json += "\"pid\":{\"kp\":"+String(Kp)+",\"ki\":"+String(Ki)+",\"kd\":"+String(Kd)+",\"force\":"+(forceValve?"true":"false")+",\"calc\":"+String(pidOutput)+"},";
+  json += "\"valves\":{\"a5\":" + String(outValues[0]) + ",\"a7\":" + String(outValues[1]) + "},";
+  
+  json += "\"probes\":{";
+  json += "\"p1\":{\"c\":"+safeFloat(probe1.conductivity)+",\"t\":"+safeFloat(probe1.temperature)+",\"s\":"+safeFloat(probe1.salinity)+"},";
+  json += "\"p2\":{\"c\":"+safeFloat(probe2.conductivity)+",\"t\":"+safeFloat(probe2.temperature)+",\"s\":"+safeFloat(probe2.salinity)+"}";
+  json += "},";
+
+  json += "\"sensors\":[";
+  for (int i = 0; i < 6; i++) {
+    json += "{\"name\":\"" + inputPinNames[i] + "\",\"val\":\"" + String(getSensorValue(i), 2) + pinUnits[i] + "\",\"avg\":\"" + String(getRollingAverage(i), 2) + pinUnits[i] + "\"}";
+    if (i < 5) json += ",";
+  }
+  json += "]}";
+  server.send(200, "application/json", json);
+}
+
+void handleSetOutputs() {
+  if (server.hasArg("kp")) Kp = server.arg("kp").toFloat();
+  if (server.hasArg("ki")) Ki = server.arg("ki").toFloat();
+  if (server.hasArg("kd")) Kd = server.arg("kd").toFloat();
+  forceValve = server.hasArg("force");
+  if (forceValve && server.hasArg("a5")) outValues[0] = server.arg("a5").toFloat();
+  if (server.hasArg("a7")) outValues[1] = server.arg("a7").toFloat();
+
+  analogWrite(outputPins[0], percentToDAC(outValues[0]));
+  analogWrite(outputPins[1], percentToDAC(outValues[1]));
+  server.sendHeader("Location", "/", true);
+  server.send(303);
+}
+
+void handleTogglePump() {
+  hpPumpState = !hpPumpState;
+  digitalWrite(pinRelayHPPump, hpPumpState ? HIGH : LOW);
+  server.send(200, "text/plain", hpPumpState ? "1" : "0");
+}
+
+void handleSetStepper() {
+  if (server.hasArg("enable")) stepperEnabled = (server.arg("enable") == "1");
+  if (server.hasArg("dir")) stepperDir = (server.arg("dir") == "1");
+  
+  long newSteps = server.hasArg("steps") ? server.arg("steps").toInt() : 0;
+  if (newSteps > 0) {
+    stepperTargetSteps = newSteps;
+    stepperCurrentSteps = 0;
+  }
+
+  // Most stepper drivers are Active LOW for Enable
+  digitalWrite(pinEnable, stepperEnabled ? LOW : HIGH); 
+  digitalWrite(pinDir, stepperDir ? HIGH : LOW);
+
+  server.send(200, "text/plain", "OK");
+}
+
+void logToSD() { /* SD Logging function remains unchanged */ }
+void handleDownload() { /* Download handler remains unchanged */ }
+
+void handleRoot() {
+  String html = R"=====(
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset='UTF-8'><meta name='viewport' content='width=device-width, initial-scale=1.0'>
+<style>
+body{font-family:sans-serif; background:#f0f4f8; padding:15px; display:flex; justify-content:center;}
+.card{background:white; padding:1.5rem; border-radius:12px; box-shadow:0 4px 6px rgba(0,0,0,0.1); width:100%; max-width:480px;}
+.row{display:grid; grid-template-columns: 1.2fr 1fr 1fr; padding:6px 0; border-bottom:1px solid #eee; font-size:0.85rem;}
+.header-row{font-weight:bold; border-bottom:2px solid #3498db;}
+.val{font-family:monospace; color:#2980b9; font-weight:bold; text-align:right;}
+.avg{font-family:monospace; color:#7f8c8d; text-align:right;}
+.q-card{background:#e8f4fd; padding:10px; border-radius:8px; margin-top:10px; font-size:0.85rem;}
+.control-sec{margin-top:20px; border-top:2px solid #3498db; padding-top:15px;}
+.out-box{margin:8px 0; display:flex; justify-content:space-between; align-items:center;}
+input[type=number]{width:65px; padding:5px; border:1px solid #ccc; border-radius:4px;}
+button{background:#3498db; color:white; border:none; padding:12px; width:100%; border-radius:6px; cursor:pointer; font-weight:bold; transition: background 0.3s;}
+.btn-group{display:flex; justify-content:space-between; gap:10px; margin-bottom:10px;}
+</style>
+</head>
+<body>
+<div class='card'>
+<h3>Desalinator Dashboard</h3>
+<div class='row header-row'><span>Sensor</span><span style='text-align:right'>Inst.</span><span style='text-align:right'>Avg</span></div>
+<div id='sIn'></div>
+
+<div class='q-card'>
+  <strong>Water Quality (RS485)</strong>
+  <div class='row'><span><b>Brine:</b></span><span id='p1_c'>-</span><span id='p1_s'>-</span></div>
+  <div class='row'><span><b>SW_In:</b></span><span id='p2_c'>-</span><span id='p2_s'>-</span></div>
+</div>
+
+<div class='control-sec'>
+  <button id='pumpBtn' type='button' onclick='togglePump()' style='background:#e74c3c; margin-bottom: 15px;'>HP Pump: OFF</button>
+  
+  <div style='font-weight:bold; margin-bottom:5px;'>Stepper Motor</div>
+  <div class='btn-group'>
+    <button id='stepEnBtn' type='button' onclick='toggleStepEn()' style='background:#e74c3c;'>Motor: OFF</button>
+    <button id='stepDirBtn' type='button' onclick='toggleStepDir()' style='background:#95a5a6;'>Dir: FWD</button>
+  </div>
+  <div class='out-box'>
+    <span>Steps: <input type='number' id='stepCount' value='1000' style='width:70px;'></span>
+    <button type='button' onclick='runStepper()' style='width:auto; padding:8px 20px;'>Run</button>
+  </div>
+  <div style='font-size:0.8rem; text-align:right; color:#7f8c8d;' id='stepRem'>Remaining: 0</div>
+</div>
+
+<form action='/setoutputs' method='POST' class='control-sec'>
+  <div style='font-weight:bold; margin-bottom:5px;'>PID Tuning</div>
+  <div class='out-box'>Kp: <input type='number' step='0.01' name='kp' id='kp'> Ki: <input type='number' step='0.01' name='ki' id='ki'> Kd: <input type='number' step='0.01' name='kd' id='kd'></div>
+  <hr>
+  <div class='out-box'><span>Force Brine Valve (%)</span><input type='checkbox' name='force' id='force' onchange='toggleManual()'></div>
+  <div class='out-box'>Brine Output: <input type='number' step='0.1' name='a5' id='in_a5'></div>
+  <div class='out-box'>Feedback Valve (%): <input type='number' step='0.1' name='a7' id='in_a7'></div>
+  <button type='submit'>Save & Update</button>
+</form>
+<div id='espTime' style='text-align:center;padding:10px; font-family:monospace; font-size:0.8rem;'>...</div>
+</div>
+
+<script>
+let initialLoad = true;
+let s_en = false, s_dir = true;
+
+function toggleManual() { document.getElementById('in_a5').disabled = !document.getElementById('force').checked; }
+function fmt(val, unit) { return (val === null || val === undefined) ? '--' : val.toFixed(1) + unit; }
+
+function togglePump() {
+  fetch('/togglepump', {method: 'POST'}).then(r => r.text()).then(state => {
+    const btn = document.getElementById('pumpBtn');
+    btn.style.background = (state === '1') ? '#2ecc71' : '#e74c3c';
+    btn.innerText = (state === '1') ? 'HP Pump: ON' : 'HP Pump: OFF';
+  });
+}
+
+function toggleStepEn() { s_en = !s_en; sendStepper(0); }
+function toggleStepDir() { s_dir = !s_dir; sendStepper(0); }
+function runStepper() { sendStepper(document.getElementById('stepCount').value); }
+
+function sendStepper(steps) {
+  fetch(`/setstepper?enable=${s_en?1:0}&dir=${s_dir?1:0}&steps=${steps}`, {method: 'POST'});
+}
+
+setInterval(()=>{
+  fetch('/getdata').then(r=>r.json()).then(d=>{
+    document.getElementById('espTime').innerText = d.time;
+    
+    if(initialLoad) {
+      document.getElementById('kp').value = d.pid.kp;
+      document.getElementById('ki').value = d.pid.ki;
+      document.getElementById('kd').value = d.pid.kd;
+      document.getElementById('force').checked = d.pid.force;
+      document.getElementById('in_a7').value = d.valves.a7;
+      
+      const pBtn = document.getElementById('pumpBtn');
+      pBtn.style.background = d.pump ? '#2ecc71' : '#e74c3c';
+      pBtn.innerText = d.pump ? 'HP Pump: ON' : 'HP Pump: OFF';
+      
+      toggleManual(); 
+      initialLoad = false;
+    }
+
+    // Sync Stepper UI State from backend
+    s_en = d.stepper.en;
+    s_dir = d.stepper.dir;
+    
+    const eBtn = document.getElementById('stepEnBtn');
+    eBtn.style.background = s_en ? '#2ecc71' : '#e74c3c';
+    eBtn.innerText = s_en ? 'Motor: ON' : 'Motor: OFF';
+    
+    const dBtn = document.getElementById('stepDirBtn');
+    dBtn.innerText = s_dir ? 'Dir: FWD' : 'Dir: REV';
+    
+    document.getElementById('stepRem').innerText = 'Remaining: ' + Math.max(0, d.stepper.rem);
+    
+    document.getElementById('p1_c').innerText = fmt(d.probes.p1.c, ' uS');
+    document.getElementById('p1_s').innerText = fmt(d.probes.p1.s, ' PSU');
+    document.getElementById('p2_c').innerText = fmt(d.probes.p2.c, ' uS');
+    document.getElementById('p2_s').innerText = fmt(d.probes.p2.s, ' PSU');
+
+    const brineIn = document.getElementById('in_a5');
+    if(d.pid.force) { if(document.activeElement !== brineIn) brineIn.value = d.valves.a5; }
+    else { brineIn.value = d.pid.calc.toFixed(1); }
+
+    document.getElementById('sIn').innerHTML = d.sensors.map(s=>`
+      <div class='row'><span>${s.name}</span><span class='val'>${s.val}</span><span class='avg'>${s.avg}</span></div>
+    `).join('');
+  }).catch(e => console.log("Fetch Error: ", e));
+}, 2000);
+</script>
+</body></html>
+)=====";
+  server.send(200, "text/html", html);
+}

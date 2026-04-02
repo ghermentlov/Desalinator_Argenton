@@ -1,0 +1,60 @@
+1. High pressure handling:
+a. Safety: I want one of the 2 cores of the ESP32 to be entirely dedicated to checking the high pressure. The high pressure will be monitored at a higher rate than the other values (10Hz), while the others should be recorded only at 1Hz.
+There will be 2 values checked, and if any of the 2 criteria is being violated, it will switch the pump off until the alarm is cleared.
+First, there is a criteria on the instantaneous value. If even a single recorded value goes above that threshold, it switches off until the alarm is cleared.
+Second, there is a criteria on the average value, as defined in the Display section below. If that average value goes above that second threshold, it switches off until the alarm is cleared.
+
+b. Regulation:
+The high pressure will be regulated by rotating the stepper.  It will use an "Incremental" PID Approach to convert the PID output into steps. There will also be a "deadband" around the target. These values will be given by the user and recorded through the webpage as described in the "Display" part below.
+In any case, when the system starts, it should never be regulating. Only when the user asks for it, it will start turning the stepper.
+The pressure increases when the stepper is turning in reverse (clockwise) and decreases when the stepper turns forward (counter clockwise).
+For reference, there is about 500 steps at most between low and the functioning high pressure. At high pressure, even a single step influences the pressure in a noticeable way.
+VERY IMPORTANT: I want to regulate the average high pressure as defined below.
+The thresholds should be entered manually as explained in the display part.
+
+2. Handling of the parameters:
+a. Important parameters should be saved on the ROM, so when the controller restarts, the previous parameters are still there. I let you organize that as you see fit. New parameters are only being recorded when the user saves new parameters.
+These parameters include the number of averaging points, of which the handling is changed as you will see in the 2. Display section.
+There will also be the Kp, Ki, Kd indices of the PID controllers.
+It will also record whether a valve is being forced and the corresponding forced value.
+All safety pressure values on the high pressure should be stored as well.
+All parameters can be set to 1 and I will set them myself later through the interface.
+
+2. Display:
+a. Remove the "Water quality" mention. Treat the RS485 probe in the same way as the other sensors. 
+Hence, re-organize as follows, the "Avg points" shows the current number used for averaging, next to it should be a box to change the number of points used for the averaging ("-" and "|" should not be displayed, they are here to explain how columns/raws align):
+
+- | Inst. | Avg | Avg points | New Avg points
+Incoming sea water | - | - | - | - 
+Pressure (bars) | Value | Value | Value | Box
+Flow (L/min) | Value | Value | Value | Box
+Conductivity (µS/cm) | Value | Value | Value | Box
+Temperature (°C) | Value | Value | Value | Box
+Salinity (PSU) | Value | Value | Value | Box
+
+High pressure water | - | - | - | - 
+Pressure (bars) | Value | Value | Value | Box | Max Value
+Flow (L/min) | Value | Value | Value | Box
+
+Brine | - | - | - | - 
+Pressure (bars) | Value | Value | Value | Box
+Flow (L/min) | Value | Value | Value | Box
+Conductivity (µS/cm) | Value | Value | Value | Box
+Temperature (°C) | Value | Value | Value | Box
+Salinity (PSU) | Value | Value | Value | Box
+
+The "High pressure water" pressure raw has one more column than the rest, in order to display the highest value among the ones used for the rolling average.
+
+b.  High pressure safety and regulation:
+As explained above, the stepper now controls the pressure. Add the parameters for the PID controller here below the button to turn on/off the high pressure pump. Even if the pump is turned on, it should not start regulating straight away.
+I will default to the stepper being in manual mode and disabled, until the user triggers the regulation.
+Also add a box for the target pressure value and another one for the deadband (eg if i enter "1" in that box and the target is 62, it should not change unless the average high pressure is outside the the 61-63 bars range).
+When in the deadband, the motor should be disabled, and enable again only when a movement is asked.
+The instantaneous and average thresholds should be entered in boxes here. There should be a third box that will give trigger a visible warning if the instantaneous value goes above it.
+There should be a button for manually commanding the stepper called "Manual stepper control". When pressed, the regulation stops. The motor is first enabled and a second button needs to be pressed to enable it.
+Then, a certain number of steps can be entered to control it (initially "1" , not "1000" as is currently the case), and the direction can be changed as well: change the FWD/RVS with Counter clockwise and Clockwise respectively.
+
+c. Keep the pressure PID for the brine as is. Add a second PID to regulate the salinity of the brine and also allow to force the valve as is currently the case for the other one.
+The PID used the value of salinity of the brine and a target entered by the user to regulate open/close the feedback valve. If that valve is at 0%, the salinity is low, and the higher the %, the higher the salinity.
+
+3. Save all average values once per minute in a csv file, with a timestamp.
